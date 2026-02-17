@@ -14,6 +14,8 @@
     var showPubKey = true;
     var showPrivKey = true;
     var showQr = false;
+    var qrHideTimeoutEvent = null;
+    var QR_HIDE_DELAY_MS = 1200;
     var litecoinUseLtub = true;
 
     var entropyChangeTimeoutEvent = null;
@@ -102,6 +104,14 @@
     DOM.qrImage = DOM.qrContainer.find(".qr-image");
     DOM.qrHint = DOM.qrContainer.find(".qr-hint");
     DOM.showQrEls = $("[data-show-qr]");
+    DOM.generatedPhraseQr = $(".generated-phrase-qr");
+    DOM.generatedPhraseQrImage = DOM.generatedPhraseQr.find(".generated-phrase-qr-image");
+    DOM.specialMode = $("#special-mode");
+    DOM.specialModeIndicator = $("#special-mode-indicator");
+    DOM.specialModeInfo = $("#special-mode-info");
+    DOM.specialModeDescription = $("#special-mode-description");
+    DOM.encodedPhraseGroup = $("#encoded-phrase-group");
+    DOM.encodedPhrase = $("#encoded-phrase");
 
     function init() {
         // Events
@@ -133,7 +143,10 @@
         DOM.csvTab.on("click", updateCsv);
         DOM.languages.on("click", languageChanged);
         DOM.useBitpayAddresses.on("change", useBitpayAddressesChange);
+        DOM.specialMode.on("change", specialModeChanged);
         setQrEvents(DOM.showQrEls);
+        DOM.qrContainer.on("mouseenter", cancelQrHide);
+        DOM.qrContainer.on("mouseleave", scheduleQrDestroy);
         disableForms();
         hidePending();
         hideValidationError();
@@ -217,8 +230,10 @@
         var errorText = findPhraseErrors(phrase);
         if (errorText) {
             showValidationError(errorText);
+            updateGeneratedPhraseQr("");
             return;
         }
+        updateGeneratedPhraseQr(phrase);
         // Calculate and display
         var passphrase = "";
         calcBip32RootKeyFromSeed(phrase, passphrase);
@@ -285,6 +300,7 @@
             DOM.phrase.val("");
             DOM.entropy.val("");
             DOM.seed.val("");
+            updateGeneratedPhraseQr("");
             phraseChanged();
             return;
         }
@@ -341,8 +357,10 @@
         var errorText = validateRootKey(rootKeyBase58);
         if (errorText) {
             showValidationError(errorText);
+            updateGeneratedPhraseQr("");
             return;
         }
+        updateGeneratedPhraseQr("");
         // Calculate and display
         calcBip32RootKeyFromBase58(rootKeyBase58);
         calcForDerivationPath();
@@ -408,6 +426,126 @@
         phraseChanged();
     }
 
+    function specialModeChanged() {
+        var mode = DOM.specialMode.val();
+        var descriptions = {
+            "none": "",
+            "sha256": "Each mnemonic word is hashed with SHA-256, then the hex results are concatenated to form a new passphrase for seed generation.",
+            "sha512": "Each mnemonic word is hashed with SHA-512, then the hex results are concatenated to form a new passphrase for seed generation.",
+            "double-sha256": "Each mnemonic word is hashed with SHA-256 twice (hash of hash), providing extra scrambling before seed generation.",
+            "sha256-sha512": "Each word is first hashed with SHA-256, then that result is hashed with SHA-512, creating a chain of hashes.",
+            "reverse-sha256": "The mnemonic words are reversed in order, then the entire reversed phrase is hashed with SHA-256.",
+            "hex": "Each mnemonic word is converted to its hexadecimal UTF-8 byte representation.",
+            "base64": "The entire mnemonic phrase is Base64 encoded before being used for seed generation."
+        };
+        if (mode === "none") {
+            DOM.specialModeIndicator.hide();
+            DOM.specialModeInfo.hide();
+            DOM.encodedPhraseGroup.hide();
+            DOM.encodedPhrase.val("");
+        } else {
+            DOM.specialModeIndicator.show();
+            DOM.specialModeInfo.show();
+            DOM.encodedPhraseGroup.show();
+            DOM.specialModeDescription.text(descriptions[mode] || "");
+        }
+        // Re-generate if there's already a phrase
+        if (DOM.phrase.val().trim().length > 0) {
+            phraseChanged();
+        }
+    }
+
+    function applySpecialEncoding(phrase) {
+        var mode = DOM.specialMode.val();
+        if (mode === "none" || !mode) {
+            DOM.encodedPhraseGroup.hide();
+            DOM.encodedPhrase.val("");
+            return phrase;
+        }
+
+        var encoded = "";
+        var words = phrase.trim().split(/\s+/);
+
+        switch (mode) {
+            case "sha256":
+                // Hash each word individually with SHA-256, concatenate hex results
+                var parts = [];
+                for (var i = 0; i < words.length; i++) {
+                    var hash = sjcl.hash.sha256.hash(words[i]);
+                    parts.push(sjcl.codec.hex.fromBits(hash));
+                }
+                encoded = parts.join("");
+                break;
+
+            case "sha512":
+                // Hash each word individually with SHA-512, concatenate hex results
+                var parts = [];
+                for (var i = 0; i < words.length; i++) {
+                    var hash = sjcl.hash.sha512.hash(words[i]);
+                    parts.push(sjcl.codec.hex.fromBits(hash));
+                }
+                encoded = parts.join("");
+                break;
+
+            case "double-sha256":
+                // Double SHA-256: hash each word twice
+                var parts = [];
+                for (var i = 0; i < words.length; i++) {
+                    var hash1 = sjcl.hash.sha256.hash(words[i]);
+                    var hex1 = sjcl.codec.hex.fromBits(hash1);
+                    var hash2 = sjcl.hash.sha256.hash(hex1);
+                    parts.push(sjcl.codec.hex.fromBits(hash2));
+                }
+                encoded = parts.join("");
+                break;
+
+            case "sha256-sha512":
+                // Chain: SHA-256 first, then SHA-512
+                var parts = [];
+                for (var i = 0; i < words.length; i++) {
+                    var hash256 = sjcl.hash.sha256.hash(words[i]);
+                    var hex256 = sjcl.codec.hex.fromBits(hash256);
+                    var hash512 = sjcl.hash.sha512.hash(hex256);
+                    parts.push(sjcl.codec.hex.fromBits(hash512));
+                }
+                encoded = parts.join("");
+                break;
+
+            case "reverse-sha256":
+                // Reverse word order, then SHA-256 the whole phrase
+                var reversed = words.slice().reverse().join(" ");
+                var hash = sjcl.hash.sha256.hash(reversed);
+                encoded = sjcl.codec.hex.fromBits(hash);
+                break;
+
+            case "hex":
+                // Convert each word to hex bytes
+                var parts = [];
+                for (var i = 0; i < words.length; i++) {
+                    var wordHex = "";
+                    for (var j = 0; j < words[i].length; j++) {
+                        var charCode = words[i].charCodeAt(j);
+                        wordHex += charCode.toString(16).padStart(2, "0");
+                    }
+                    parts.push(wordHex);
+                }
+                encoded = parts.join("");
+                break;
+
+            case "base64":
+                // Base64 encode the entire phrase
+                encoded = btoa(unescape(encodeURIComponent(phrase)));
+                break;
+
+            default:
+                encoded = phrase;
+        }
+
+        DOM.encodedPhrase.val(encoded);
+        DOM.encodedPhraseGroup.show();
+        return encoded;
+    }
+
     function toggleIndexes() {
         showIndex = !showIndex;
         $("td.index span").toggleClass("invisible");
@@ -431,8 +569,25 @@
     // Private methods
 
    
+    function updateGeneratedPhraseQr(phrase) {
+        DOM.generatedPhraseQrImage.empty();
+        if (!phrase) {
+            DOM.generatedPhraseQr.addClass("hidden");
+            return;
+        }
+        var qrEl = kjua({
+            text: phrase,
+            render: "canvas",
+            size: 240,
+            ecLevel: 'H',
+        });
+        DOM.generatedPhraseQrImage.append(qrEl);
+        DOM.generatedPhraseQr.removeClass("hidden");
+    }
+
     function calcBip32RootKeyFromSeed(phrase, passphrase) {
-        seed = mnemonic.toSeed(phrase, passphrase);
+        var processedPhrase = applySpecialEncoding(phrase);
+        seed = mnemonic.toSeed(processedPhrase, passphrase);
         bip32RootKey = bitcoinjs.bitcoin.HDNode.fromSeedHex(seed, network);
     }
 
@@ -868,6 +1023,7 @@
     function clearDisplay() {
         clearAddressesList();
         clearKeys();
+        updateGeneratedPhraseQr("");
         hideValidationError();
     }
 
@@ -1231,13 +1387,16 @@
 
     function setQrEvents(els) {
         els.on("mouseenter", createQr);
-        els.on("mouseleave", destroyQr);
+        els.on("mouseleave", scheduleQrDestroy);
         els.on("click", toggleQr);
     }
 
     function createQr(e) {
-        var content = e.target.textContent || e.target.value;
+        cancelQrHide();
+        var target = e.currentTarget || e.target;
+        var content = target.textContent || target.value;
         if (content) {
+            DOM.qrImage.text("");
             var qrEl = kjua({
                 text: content,
                 render: "canvas",
@@ -1245,6 +1404,7 @@
                 ecLevel: 'H',
             });
             DOM.qrImage.append(qrEl);
+            positionQrNearTarget(target);
             if (!showQr) {
                 DOM.qrHider.addClass("hidden");
             }
@@ -1255,9 +1415,43 @@
         }
     }
 
+    function scheduleQrDestroy() {
+        cancelQrHide();
+        qrHideTimeoutEvent = setTimeout(destroyQr, QR_HIDE_DELAY_MS);
+    }
+
+    function cancelQrHide() {
+        if (qrHideTimeoutEvent != null) {
+            clearTimeout(qrHideTimeoutEvent);
+            qrHideTimeoutEvent = null;
+        }
+    }
+
     function destroyQr() {
+        cancelQrHide();
         DOM.qrImage.text("");
         DOM.qrContainer.addClass("hidden");
+    }
+
+    function positionQrNearTarget(target) {
+        var rect = target.getBoundingClientRect();
+        var qrWidth = DOM.qrContainer.outerWidth() || 330;
+        var qrHeight = DOM.qrContainer.outerHeight() || 350;
+        var left = rect.right + 12;
+        var top = rect.top;
+        if (left + qrWidth > window.innerWidth - 8) {
+            left = rect.left - qrWidth - 12;
+        }
+        if (left < 8) {
+            left = 8;
+        }
+        if (top + qrHeight > window.innerHeight - 8) {
+            top = window.innerHeight - qrHeight - 8;
+        }
+        if (top < 8) {
+            top = 8;
+        }
+        DOM.qrContainer.css({ top: top + "px", left: left + "px", right: "auto" });
     }
 
     function toggleQr() {
