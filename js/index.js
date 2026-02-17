@@ -14,6 +14,8 @@
     var showPubKey = true;
     var showPrivKey = true;
     var showQr = false;
+    var qrHideTimeoutEvent = null;
+    var QR_HIDE_DELAY_MS = 1200;
     var litecoinUseLtub = true;
 
     var entropyChangeTimeoutEvent = null;
@@ -102,6 +104,8 @@
     DOM.qrImage = DOM.qrContainer.find(".qr-image");
     DOM.qrHint = DOM.qrContainer.find(".qr-hint");
     DOM.showQrEls = $("[data-show-qr]");
+    DOM.generatedPhraseQr = $(".generated-phrase-qr");
+    DOM.generatedPhraseQrImage = DOM.generatedPhraseQr.find(".generated-phrase-qr-image");
 
     function init() {
         // Events
@@ -134,6 +138,8 @@
         DOM.languages.on("click", languageChanged);
         DOM.useBitpayAddresses.on("change", useBitpayAddressesChange);
         setQrEvents(DOM.showQrEls);
+        DOM.qrContainer.on("mouseenter", cancelQrHide);
+        DOM.qrContainer.on("mouseleave", scheduleQrDestroy);
         disableForms();
         hidePending();
         hideValidationError();
@@ -217,8 +223,10 @@
         var errorText = findPhraseErrors(phrase);
         if (errorText) {
             showValidationError(errorText);
+            updateGeneratedPhraseQr("");
             return;
         }
+        updateGeneratedPhraseQr(phrase);
         // Calculate and display
         var passphrase = "";
         calcBip32RootKeyFromSeed(phrase, passphrase);
@@ -285,6 +293,7 @@
             DOM.phrase.val("");
             DOM.entropy.val("");
             DOM.seed.val("");
+            updateGeneratedPhraseQr("");
             phraseChanged();
             return;
         }
@@ -341,8 +350,10 @@
         var errorText = validateRootKey(rootKeyBase58);
         if (errorText) {
             showValidationError(errorText);
+            updateGeneratedPhraseQr("");
             return;
         }
+        updateGeneratedPhraseQr("");
         // Calculate and display
         calcBip32RootKeyFromBase58(rootKeyBase58);
         calcForDerivationPath();
@@ -431,6 +442,22 @@
     // Private methods
 
    
+    function updateGeneratedPhraseQr(phrase) {
+        DOM.generatedPhraseQrImage.empty();
+        if (!phrase) {
+            DOM.generatedPhraseQr.addClass("hidden");
+            return;
+        }
+        var qrEl = kjua({
+            text: phrase,
+            render: "canvas",
+            size: 240,
+            ecLevel: 'H',
+        });
+        DOM.generatedPhraseQrImage.append(qrEl);
+        DOM.generatedPhraseQr.removeClass("hidden");
+    }
+
     function calcBip32RootKeyFromSeed(phrase, passphrase) {
         seed = mnemonic.toSeed(phrase, passphrase);
         bip32RootKey = bitcoinjs.bitcoin.HDNode.fromSeedHex(seed, network);
@@ -868,6 +895,7 @@
     function clearDisplay() {
         clearAddressesList();
         clearKeys();
+        updateGeneratedPhraseQr("");
         hideValidationError();
     }
 
@@ -1231,13 +1259,16 @@
 
     function setQrEvents(els) {
         els.on("mouseenter", createQr);
-        els.on("mouseleave", destroyQr);
+        els.on("mouseleave", scheduleQrDestroy);
         els.on("click", toggleQr);
     }
 
     function createQr(e) {
-        var content = e.target.textContent || e.target.value;
+        cancelQrHide();
+        var target = e.currentTarget || e.target;
+        var content = target.textContent || target.value;
         if (content) {
+            DOM.qrImage.text("");
             var qrEl = kjua({
                 text: content,
                 render: "canvas",
@@ -1245,6 +1276,7 @@
                 ecLevel: 'H',
             });
             DOM.qrImage.append(qrEl);
+            positionQrNearTarget(target);
             if (!showQr) {
                 DOM.qrHider.addClass("hidden");
             }
@@ -1255,9 +1287,43 @@
         }
     }
 
+    function scheduleQrDestroy() {
+        cancelQrHide();
+        qrHideTimeoutEvent = setTimeout(destroyQr, QR_HIDE_DELAY_MS);
+    }
+
+    function cancelQrHide() {
+        if (qrHideTimeoutEvent != null) {
+            clearTimeout(qrHideTimeoutEvent);
+            qrHideTimeoutEvent = null;
+        }
+    }
+
     function destroyQr() {
+        cancelQrHide();
         DOM.qrImage.text("");
         DOM.qrContainer.addClass("hidden");
+    }
+
+    function positionQrNearTarget(target) {
+        var rect = target.getBoundingClientRect();
+        var qrWidth = DOM.qrContainer.outerWidth() || 330;
+        var qrHeight = DOM.qrContainer.outerHeight() || 350;
+        var left = rect.right + 12;
+        var top = rect.top;
+        if (left + qrWidth > window.innerWidth - 8) {
+            left = rect.left - qrWidth - 12;
+        }
+        if (left < 8) {
+            left = 8;
+        }
+        if (top + qrHeight > window.innerHeight - 8) {
+            top = window.innerHeight - qrHeight - 8;
+        }
+        if (top < 8) {
+            top = 8;
+        }
+        DOM.qrContainer.css({ top: top + "px", left: left + "px", right: "auto" });
     }
 
     function toggleQr() {
